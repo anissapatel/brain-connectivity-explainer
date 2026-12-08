@@ -54,7 +54,7 @@ else:
         ).split(tr, y[tr], groups=sites[tr])
     )
 path = RES / f"gcn_selection_{args.scheme}_fold{args.outer_fold}_ep{args.epochs}.json"
-out = json.load(open(path))["configs"] if path.exists() else {}
+out = {}
 if "LR_reference" not in out:   # linear reference on the same inner folds (C fixed, no tuning)
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import make_pipeline
