@@ -22,7 +22,7 @@ from src.train import CONFIGS, prep_graphs, train_model, predict
 ap = argparse.ArgumentParser()
 ap.add_argument("--scheme", choices=["random", "site"], required=True)
 ap.add_argument("--run-name", default="full", help="processed-data run (data/processed/<run-name>)")
-ap.add_argument("--config", choices=list(CONFIGS), required=True)
+ap.add_argument("--config", choices=list(CONFIGS), default=None, help="Model configuration; omit to use the selected configuration for this outer fold")
 ap.add_argument("--epochs", type=int, default=100)
 ap.add_argument("--explainer-epochs", type=int, default=100)
 ap.add_argument("--seed", type=int, default=0)
@@ -31,6 +31,44 @@ ap.add_argument("--holdout", action="store_true")
 ap.add_argument("--holdout-fold", type=int, default=0, help="which of the 5 folds is the test set (0 = original)")
 ap.add_argument("--no-edges", action="store_true", help="ablation: delete ALL edges, skip explainer")
 args = ap.parse_args()
+if args.config is None:
+    if not args.holdout:
+        ap.error("Automatic configuration selection requires --holdout.")
+
+    if args.seed != 0:
+        ap.error(
+            "Fold-specific selections were generated with split seed 0. "
+            "Use --seed 0."
+        )
+if args.config is None:
+    selection_path = (
+        ROOT / "results" / args.run_name /
+        f"gcn_selection_{args.scheme}_fold{args.holdout_fold}_ep{args.epochs}.json"
+    )
+
+    if not selection_path.exists():
+        raise FileNotFoundError(
+            f"No fold-specific selection found: {selection_path}. "
+            "Run select_gcn.py for this scheme and outer fold first."
+        )
+
+    with open(selection_path, "r") as f:
+        selection = json.load(f)
+
+    args.config = selection["best"]
+
+    print(
+        f"Using selected configuration for "
+        f"{args.scheme} fold {args.holdout_fold}: {args.config}"
+    )
+print(
+    f"CONFIG CHECK: scheme={args.scheme}, "
+    f"fold={args.holdout_fold}, "
+    f"epochs={args.epochs}, "
+    f"selected={args.config}",
+    flush=True
+)
+
 cfg = CONFIGS[args.config]
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 out = ROOT / "results" / args.run_name / (("holdout_" if args.holdout else "") + args.scheme + "_" + args.config
@@ -73,7 +111,7 @@ def prob_removed(model, g, drop_unique):
 
 torch.manual_seed(args.model_seed or 0)
 rng = np.random.default_rng(args.seed if args.model_seed is None else args.model_seed)
-for k, (tr, te) in enumerate(splits):
+for k, (tr, te) in enumerate(splits,start=args.holdout_fold if args.holdout else 0):    
     fold_of[te] = k
     row = dict(fold=k, n_train=len(tr), n_test=len(te), sites_test=sorted(set(sites[te])),
                test_asd_frac=float(y[te].mean()))

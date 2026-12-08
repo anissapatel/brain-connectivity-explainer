@@ -10,20 +10,51 @@ from src.train import CONFIGS, prep_graphs, train_model, predict
 
 ap = argparse.ArgumentParser(); ap.add_argument("--scheme", choices=["random", "site"], required=True)
 ap.add_argument("--run-name", default="full", help="processed-data run (data/processed/<run-name>)")
+ap.add_argument("--outer-fold", type=int, default=0, choices=range(5), help="Outer fold used for hyperparameter selection")
 ap.add_argument("--epochs", type=int, default=100); ap.add_argument("--only", nargs="*", default=None)
 args = ap.parse_args()
-dev = torch.device("cuda")
+dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 RES = ROOT / "results" / args.run_name; RES.mkdir(parents=True, exist_ok=True)
 summary, corrs, y, graphs = load_all(args.run_name); sites = summary["site"].astype(str).values
 X = np.zeros((len(y), 1))
+
 if args.scheme == "random":
-    tr, _ = next(iter(StratifiedKFold(5, shuffle=True, random_state=0).split(X, y)))
-    inner = list(StratifiedKFold(3, shuffle=True, random_state=1).split(tr, y[tr]))
+    outer_splits = list(
+        StratifiedKFold(
+            n_splits=5,
+            shuffle=True,
+            random_state=0
+        ).split(X, y)
+    )
 else:
-    tr, _ = next(iter(StratifiedGroupKFold(5, shuffle=True, random_state=0).split(X, y, groups=sites)))
-    inner = list(StratifiedGroupKFold(3, shuffle=True, random_state=1).split(tr, y[tr], groups=sites[tr]))
-path = RES / f"gcn_selection_{args.scheme}.json"
-out = json.load(open(path))["configs"] if path.exists() else {}
+    outer_splits = list(
+        StratifiedGroupKFold(
+            n_splits=5,
+            shuffle=True,
+            random_state=0
+        ).split(X, y, groups=sites)
+    )
+
+tr, te = outer_splits[args.outer_fold]
+
+if args.scheme == "random":
+    inner = list(
+        StratifiedKFold(
+            n_splits=3,
+            shuffle=True,
+            random_state=1
+        ).split(tr, y[tr])
+    )
+else:
+    inner = list(
+        StratifiedGroupKFold(
+            n_splits=3,
+            shuffle=True,
+            random_state=1
+        ).split(tr, y[tr], groups=sites[tr])
+    )
+path = RES / f"gcn_selection_{args.scheme}_fold{args.outer_fold}_ep{args.epochs}.json"
+out = {}
 if "LR_reference" not in out:   # linear reference on the same inner folds (C fixed, no tuning)
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import make_pipeline
@@ -44,5 +75,10 @@ for name, cfg in CONFIGS.items():
     out[name] = dict(inner_aucs=aucs, mean=float(np.mean(aucs)), sd=float(np.std(aucs)), sec=time.time() - t0)
     print(f"[{args.scheme}] {name:16s} inner AUC {np.mean(aucs):.3f} ± {np.std(aucs):.3f}  {aucs}  ({time.time()-t0:.0f}s)", flush=True)
 best = max((k for k in out if k != "LR_reference"), key=lambda k: out[k]["mean"])
-json.dump(dict(best=best, configs=out), open(RES / f"gcn_selection_{args.scheme}.json", "w"), indent=1)
+with open(path, "w") as f:
+    json.dump(
+        dict(best=best, configs=out),
+        f,
+        indent=2
+    )
 print("BEST:", best)
