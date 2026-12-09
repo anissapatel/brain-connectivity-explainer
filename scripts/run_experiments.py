@@ -4,7 +4,7 @@ Usage: python scripts/run_experiments.py --scheme {random,site} --holdout --conf
 GNN model selection inside src.train uses a validation split carved from TRAIN only.
 Config choice itself is made by scripts/select_gcn.py on the train portion only.
 """
-import argparse, json, sys, time
+import argparse, json, re, sys, time
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -12,25 +12,53 @@ import numpy as np
 import torch
 from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
 from sklearn.metrics import roc_auc_score, balanced_accuracy_score, accuracy_score
-from sklearn.model_selection import StratifiedKFold, StratifiedGroupKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
 from torch_geometric.explain import Explainer, GNNExplainer
 from src.data import load_all
-from src.train import CONFIGS, prep_graphs, train_model, predict
+from src.evaluation import cv_splits, run_nested
+from src.train import CONFIGS, NESTED_CONFIGS, prep_graphs, train_model, predict
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--scheme", choices=["random", "site"], required=True)
 ap.add_argument("--run-name", default="full", help="processed-data run (data/processed/<run-name>)")
-ap.add_argument("--config", choices=list(CONFIGS), default=None, help="Model configuration; omit to use the selected configuration for this outer fold")
-ap.add_argument("--epochs", type=int, default=100)
+configs = CONFIGS | NESTED_CONFIGS
+ap.add_argument("--config", choices=list(configs), default=None, help="Model configuration; omit to use the selected configuration for this outer fold")
+ap.add_argument("--epochs", type=int, default=None, help="Epoch cap (nested: 15, legacy: 100)")
 ap.add_argument("--explainer-epochs", type=int, default=100)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--model-seed", type=int, default=None, help="seed for GNN init/val split/explainer; split stays fixed by --seed")
 ap.add_argument("--holdout", action="store_true")
-ap.add_argument("--holdout-fold", type=int, default=0, help="which of the 5 folds is the test set (0 = original)")
+ap.add_argument("--holdout-fold", type=int, choices=range(5), default=0, help="which of the 5 folds is the test set (0 = original)")
 ap.add_argument("--no-edges", action="store_true", help="ablation: delete ALL edges, skip explainer")
+ap.add_argument("--skip-explainer", action="store_true", help="score predictions without running GNNExplainer")
+ap.add_argument("--nested", action="store_true", help="compare all four model families on all outer folds")
+ap.add_argument("--benchmark-tag", default="quick", help="nested output directory suffix")
+ap.add_argument("--model-seeds", type=int, nargs="+", default=[0, 1, 2], help="matched seeds for the nested benchmark")
+ap.add_argument("--patience", type=int, default=4, help="nested epochs without an improved validation AUC")
+ap.add_argument("--matched-operators", action="store_true", help="also score depth- and pooling-matched GNN operators")
 args = ap.parse_args()
+args.epochs = args.epochs if args.epochs is not None else (15 if args.nested else 100)
+if args.epochs < 1:
+    ap.error("--epochs must be positive")
+if args.nested:
+    if args.config is not None or args.no_edges or args.model_seed is not None:
+        ap.error("Use --model-seeds for --nested. --config and --no-edges are legacy options.")
+    if len(set(args.model_seeds)) != len(args.model_seeds) or min(args.model_seeds) < 0:
+        ap.error("--model-seeds must be distinct, nonnegative integers")
+    if args.patience < 1:
+        ap.error("--patience must be positive")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.benchmark_tag):
+        ap.error("--benchmark-tag may contain only letters, digits, underscores, and hyphens")
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.set_num_threads(2)
+    print(f"Nested benchmark device: {dev}", flush=True)
+    run_nested(*load_all(args.run_name), ROOT / "results" / args.run_name / f"nested_{args.benchmark_tag}",
+               args.scheme, args.seed, args.model_seeds, args.epochs, dev,
+               fold=args.holdout_fold if args.holdout else None,
+               patience=args.patience, matched_operators=args.matched_operators)
+    raise SystemExit(0)
+
 if args.config is None:
     if not args.holdout:
         ap.error("Automatic configuration selection requires --holdout.")
@@ -69,10 +97,15 @@ print(
     flush=True
 )
 
-cfg = CONFIGS[args.config]
+cfg = configs[args.config]
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-out = ROOT / "results" / args.run_name / (("holdout_" if args.holdout else "") + args.scheme + "_" + args.config
-                          + ("_noedges" if args.no_edges else "") + (f"_split{args.seed}" if args.seed else "") + (f"_f{args.holdout_fold}" if args.holdout_fold else "") + (f"_ms{args.model_seed}" if args.model_seed is not None else ""))
+run_dir = ("holdout_" if args.holdout else "") + f"{args.scheme}_{args.config}"
+run_dir += "_noedges" if args.no_edges else ""
+run_dir += f"_split{args.seed}" if args.seed else ""
+run_dir += f"_f{args.holdout_fold}" if args.holdout_fold else ""
+run_dir += f"_ms{args.model_seed}" if args.model_seed is not None else ""
+run_dir += "_scores" if args.skip_explainer else ""
+out = ROOT / "results" / args.run_name / run_dir
 out.mkdir(parents=True, exist_ok=True)
 timings = {}
 
@@ -87,10 +120,7 @@ N, R = len(y), corrs.shape[1]
 iu = np.triu_indices(R, 1)
 X = corrs[:, iu[0], iu[1]]
 k_ = 5 if args.holdout else 10
-if args.scheme == "random":
-    splits = list(StratifiedKFold(k_, shuffle=True, random_state=args.seed).split(X, y))
-else:
-    splits = list(StratifiedGroupKFold(k_, shuffle=True, random_state=args.seed).split(X, y, groups=sites))
+splits = cv_splits(y, sites, args.scheme, k_, args.seed)
 if args.holdout:
     splits = splits[args.holdout_fold:args.holdout_fold + 1]
 
@@ -136,7 +166,7 @@ for k, (tr, te) in enumerate(splits,start=args.holdout_fold if args.holdout else
     msg = (f"[{args.scheme}/{args.config}{'/noedges' if args.no_edges else ''}] fold {k}: n_test={len(te)} "
            f"GNN auc={row['gcn_auc']:.3f} bacc={row['gcn_bacc']:.3f} (val {val_auc:.3f}) "
            f"LR auc={row['lr_auc']:.3f} | GNN p-range [{p_gnn[te].min():.2f},{p_gnn[te].max():.2f}]")
-    if not args.no_edges:
+    if not (args.no_edges or args.skip_explainer):
         t0 = time.time()
         expl = Explainer(model=model, algorithm=GNNExplainer(epochs=args.explainer_epochs),
                          explanation_type="model", node_mask_type=None, edge_mask_type="object",

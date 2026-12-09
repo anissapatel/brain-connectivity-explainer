@@ -45,6 +45,65 @@ python scripts/analyze_final.py --fold 1     # -> results/full/final_v3_f1/
 - `scripts/analyze_final.py`: 5-seed ensemble AUC with bootstrap CIs, fidelity, explanation stability,
   site-adjusted group t-tests (FDR) and enrichment.
 
+## Nested model comparison
+
+This benchmark scores LR, EdgeLinear, GNN-only, and HybridGNN on the same five
+outer folds for each scheme and tunes each model on the three shared inner
+folds. The site-held-out scheme groups by the ABIDE `SITE_ID` cohort code at
+each level. Some institutions contribute multiple cohort codes. Training
+statistics and checkpoint selection use subjects from the current training
+partition, with a cohort-disjoint checkpoint split in the site scheme.
+
+```bash
+python scripts/prepare_data.py --n-subjects 1112 --run-name full
+python scripts/run_experiments.py --nested --scheme site
+python scripts/run_experiments.py --nested --scheme random
+python scripts/analyze_nested.py
+```
+
+On Windows, use `.venv\Scripts\python.exe` in place of `python` if your virtual
+environment is inactive. The benchmark uses CUDA when available. The quick
+protocol fixes graph density at 10%, uses three model seeds, and caps each fit
+at 15 epochs with early stopping. The ten graph configurations test two
+EdgeLinear penalties, then signed GraphConv and three edge-aware variants in
+each GNN family. The variants change depth or pooling one at a time.
+
+The runner saves fold-specific choices, inner AUCs, and held-out predictions in
+`results/full/nested_quick/`. Rerunning a command resumes completed folds with the
+same cohort and settings. Use `--benchmark-tag NAME` on the runner and analyzer
+for a distinct run. For a smoke run, add `--holdout --holdout-fold 2 --epochs 1
+--model-seeds 0 --benchmark-tag smoke`, then analyze with `--benchmark-tag smoke
+--allow-partial` and the relevant `--schemes`.
+
+`performance.csv` reports the mean of the fold-level seed-ensemble ROC-AUCs
+and balanced accuracies. `paired_auc_differences.csv` compares the same test
+subjects within each fold and averages the paired differences across folds.
+Its bootstrap intervals are conditional on the fitted models and held-out
+cohorts. The GraphConv versus edge-aware contrasts compare the single
+GraphConv configuration with the edge-aware variant selected within each
+fold. `inner_metrics.csv` includes the depth- and pooling-matched comparison
+and the one-change-at-a-time depth and pooling variants. The prediction
+benchmark skips GNNExplainer. The explicit `--config`
+workflow still supports explanation and edge-removal fidelity for graph models.
+
+The full 817-subject run is summarized in [performance.csv](results/full/nested_quick/performance.csv),
+[paired_auc_differences.csv](results/full/nested_quick/paired_auc_differences.csv),
+and [inner_metrics.csv](results/full/nested_quick/inner_metrics.csv).
+
+To repeat the comparison with five seeds and a 100-epoch cap, use the same
+cohort and folds with patience of ten epochs. The matched operator comparison
+fixes both models at two message-passing layers and mean pooling.
+
+```bash
+python scripts/run_experiments.py --nested --scheme site --epochs 100 --patience 10 --model-seeds 0 1 2 3 4 --matched-operators --benchmark-tag confirm
+python scripts/run_experiments.py --nested --scheme random --epochs 100 --patience 10 --model-seeds 0 1 2 3 4 --matched-operators --benchmark-tag confirm
+python scripts/analyze_nested.py --benchmark-tag confirm --compare-to quick
+```
+
+The analyzer writes `training_epochs.csv` with the checkpoint and stopping
+epochs for every fit and `budget_comparison.csv` with paired differences from
+the quick benchmark on the same held-out participants.
+
 ## Data provenance
 - Collection: ABIDE I
 - Source: Preprocessed Connectomes Project (PCP)

@@ -12,3 +12,7 @@ data/processed/
 
 # per-run model outputs (large .npz); summaries live in results/<run>/final_v3*
 results/*/holdout_*/
+results/*/nested_smoke*/
+results/*/nested_*/folds/
+results/*/nested_*/manifest.json
+results/*/nested_*/out_of_fold.csv

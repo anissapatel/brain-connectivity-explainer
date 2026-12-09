@@ -31,6 +31,20 @@ for d in (0.1, 0.3):
 
 _GRAPH_CACHE = {}
 
+# Use the same edges, ROI inputs, width and dropout for every architecture in the comparison.
+_NESTED_BASE = dict(feat="id", readout="mean", conv="graph", signed=True, hidden=32,
+                    dropout=0.5, density=0.1)
+NESTED_CONFIGS = {
+    f"edge_linear_w{decay:g}": dict(_NESTED_BASE, model="hybrid", use_gnn=False, wd_lin=decay)
+    for decay in (0.1, 1.0)
+}
+for family in ("gnn_only", "hybrid"):
+    base = dict(_NESTED_BASE, model=family, use_gnn=True, wd_lin=1.0)
+    NESTED_CONFIGS[f"{family}_graphconv"] = base
+    NESTED_CONFIGS[f"{family}_edge_aware"] = dict(base, conv="edge_aware")
+    NESTED_CONFIGS[f"{family}_edge_aware_depth3"] = dict(base, conv="edge_aware", depth=3)
+    NESTED_CONFIGS[f"{family}_edge_aware_mean_max"] = dict(base, conv="edge_aware", readout="mean_max")
+
 
 def graphs_at_density(graphs, corrs, density):
     """Rebuild graphs at another top-|r| density (same conventions as prepare_data.py)."""
@@ -53,8 +67,9 @@ def prep_graphs(graphs, corrs, tr_idx, cfg, no_edges=False):
     """Copy graphs; standardise node features with TRAIN statistics; pick abs/signed edge weights.
     For hybrid models add edge_z = Fisher-z of the edge standardised with TRAIN per-pair mean/SD."""
     graphs = graphs_at_density(graphs, corrs, cfg.get("density", 0.1))
-    mu = corrs[tr_idx].mean(0)
-    sd = corrs[tr_idx].std(0) + 1e-6
+    if cfg["feat"] == "corrz":
+        mu = corrs[tr_idx].mean(0)
+        sd = corrs[tr_idx].std(0) + 1e-6
     if cfg.get("model") == "hybrid":
         Zf = np.arctanh(np.clip(corrs, -0.999, 0.999))
         Zs = ((Zf - Zf[tr_idx].mean(0)) / (Zf[tr_idx].std(0) + 1e-6)).astype(np.float32)
@@ -79,11 +94,12 @@ def prep_graphs(graphs, corrs, tr_idx, cfg, no_edges=False):
 
 
 def build_model(cfg):
+    kwargs = dict(feat=cfg["feat"], readout=cfg["readout"], conv=cfg["conv"],
+                  hidden=cfg.get("hidden", 64), dropout=cfg.get("dropout", 0.5),
+                  depth=cfg.get("depth", 2), n_roi=cfg.get("n_roi", 116))
     if cfg.get("model") == "hybrid":
-        return HybridGNN(use_gnn=cfg["use_gnn"], feat=cfg["feat"], readout=cfg["readout"], conv=cfg["conv"],
-                         hidden=cfg.get("hidden", 64), dropout=cfg.get("dropout", 0.5))
-    return BrainGNN(feat=cfg["feat"], readout=cfg["readout"], conv=cfg["conv"],
-                    hidden=cfg.get("hidden", 64), dropout=cfg.get("dropout", 0.5))
+        return HybridGNN(use_gnn=cfg["use_gnn"], **kwargs)
+    return BrainGNN(**kwargs)
 
 
 def _fwd(model, b):
@@ -98,10 +114,12 @@ def predict(model, G, idx, dev):
     return torch.cat(ps).numpy()
 
 
-def train_model(G, y, tr_idx, cfg, seed, dev, epochs=100, bs=32):
-    """Train on tr_idx; 15% of it is a validation split used ONLY to pick the best epoch."""
+def fit_model(G, y, tr_idx, cfg, seed, dev, epochs=100, bs=32, *, split=None, patience=None):
+    """Fit and return the best validation checkpoint with its training statistics."""
     torch.manual_seed(seed); np.random.seed(seed)
-    tr, va = train_test_split(tr_idx, test_size=0.15, stratify=y[tr_idx], random_state=seed)
+    if split is None:
+        split = train_test_split(tr_idx, test_size=0.15, stratify=y[tr_idx], random_state=seed)
+    tr, va = split
     model = build_model(cfg).to(dev)
     lin = [p for n, p in model.named_parameters() if n.startswith("lin.")]
     rest = [p for n, p in model.named_parameters() if not n.startswith("lin.")]
@@ -109,8 +127,9 @@ def train_model(G, y, tr_idx, cfg, seed, dev, epochs=100, bs=32):
     if lin:
         groups.append(dict(params=lin, weight_decay=cfg.get("wd_lin", 1.0)))
     opt = torch.optim.Adam(groups, lr=cfg.get("lr", 1e-3))
-    tl = DataLoader([G[i] for i in tr], batch_size=bs, shuffle=True, drop_last=True)
+    tl = DataLoader([G[i] for i in tr], batch_size=bs, shuffle=True, drop_last=patience is None)
     best, best_state = -1, None
+    best_epoch = 0
     for ep in range(epochs):
         model.train()
         for b in tl:
@@ -120,5 +139,14 @@ def train_model(G, y, tr_idx, cfg, seed, dev, epochs=100, bs=32):
         auc = roc_auc_score(y[va], predict(model, G, va, dev))
         if auc > best:
             best, best_state = auc, {k: v.clone() for k, v in model.state_dict().items()}
+            best_epoch = ep
+        if patience is not None and ep >= 5 and ep - best_epoch >= patience:
+            break
     model.load_state_dict(best_state); model.eval()
-    return model, best
+    return model, dict(val_auc=float(best), best_epoch=best_epoch + 1, epochs_run=ep + 1)
+
+
+def train_model(G, y, tr_idx, cfg, seed, dev, epochs=100, bs=32, *, split=None, patience=None):
+    """Fit a model and return its best validation AUC."""
+    model, stats = fit_model(G, y, tr_idx, cfg, seed, dev, epochs, bs, split=split, patience=patience)
+    return model, stats["val_auc"]
